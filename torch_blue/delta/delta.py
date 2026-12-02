@@ -84,7 +84,9 @@ class LearnableDelta(nn.Module):
                 diff = self.zeroth_order(model, x, x_std)
                 y_var = y_var + diff**2
             else:
-                assert "mode must be 'forward' or 'jacobian'"
+                raise ValueError(
+                    f"mode must be 'forward' or 'jacobian', got {self.mode!r}"
+                )
         return y_mu, y_var / k
 
     def jacobian(
