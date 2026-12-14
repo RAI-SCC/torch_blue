@@ -1,4 +1,4 @@
-from typing import Callable, Optional
+from typing import Callable
 
 import torch
 from torch import nn
@@ -9,7 +9,18 @@ class LearnableDelta(nn.Module):
     Propagate input variance through a model with a stochastic delta method.
 
     The returned output variance is differentiable and is meant to be used as the
-    predictive variance in a loss such as Gaussian NLL or CRPS.
+    predictive variance in a loss such as Gaussian NLL or CRPS. It estimates the
+    diagonal of :math:`J \Sigma_x J^\top` by averaging :math:`(J d)^2` over random
+    probes :math:`d = \sigma_x \odot r` with Rademacher vectors :math:`r`. The two
+    modes differ only in how :math:`J d` is computed:
+
+    - ``"forward"``: central finite difference
+      :math:`(f(x + h d) - f(x - h d)) / (2 h)`. Needs only model evaluations, so it
+      works with any model and fused attention kernels; costs two extra forward passes
+      per probe and has an :math:`\mathcal{O}(h^2)` error.
+    - ``"jacobian"``: exact Jacobian-vector product with :func:`torch.func.jvp`.
+      No step-size error, but the model must support forward-mode differentiation,
+      and it uses more memory.
 
     Parameters
     ----------
@@ -26,7 +37,7 @@ class LearnableDelta(nn.Module):
 
     def __init__(
         self,
-        model: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+        model: Callable[[torch.Tensor], torch.Tensor],
         increment: float = 1e-2,
         mode: str = "forward",
         num_directions: int = 2,
@@ -45,55 +56,50 @@ class LearnableDelta(nn.Module):
 
     def forward(
         self,
-        model: Optional[Callable[[torch.Tensor], torch.Tensor]],
-        x: torch.Tensor,
-        x_error: torch.Tensor,
+        input_: torch.Tensor,
+        input_error: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         r"""
         Compute the model output and its propagated variance.
 
         Parameters
         ----------
-        model: Optional[Callable]
-            Model to evaluate. ``None`` uses the stored model.
-        x: Tensor
+        input_ : Tensor
             Model input.
-        x_error: Tensor
-            Input variance, same shape as `x`.
+        input_error: Tensor
+            Input variance, same shape as `input_`.
 
         Returns
         -------
-        y_mu: Tensor
+        output: Tensor
             Model output.
-        y_var: Tensor
-            Output variance, same shape as `y_mu`.
+        output_variance: Tensor
+            Output variance, same shape as `output`.
         """
-        model = self.model if model is None else model
-        if model is None:
-            raise ValueError("no model given and none stored on the module")
+        model = self.model
         k = self.num_directions
-        y_mu = model(x)
-        x_std = x_error.clamp_min(0).sqrt()
+        output = model(input_)
+        input_std = input_error.clamp_min(0).sqrt()
 
-        y_var = torch.zeros_like(y_mu)
+        output_variance = torch.zeros_like(output)
         for _ in range(k):
             if self.mode == "jacobian":
-                diff = self.jacobian(model, x, x_std)
-                y_var = y_var + diff**2
+                diff = self.jacobian(model, input_, input_std)
+                output_variance = output_variance + diff**2
             elif self.mode == "forward":
-                diff = self.zeroth_order(model, x, x_std)
-                y_var = y_var + diff**2
+                diff = self.zeroth_order(model, input_, input_std)
+                output_variance = output_variance + diff**2
             else:
                 raise ValueError(
                     f"mode must be 'forward' or 'jacobian', got {self.mode!r}"
                 )
-        return y_mu, y_var / k
+        return output, output_variance / k
 
     def jacobian(
         self,
         model: Callable[[torch.Tensor], torch.Tensor],
-        x: torch.Tensor,
-        x_std: torch.Tensor,
+        input_: torch.Tensor,
+        input_std: torch.Tensor,
     ) -> torch.Tensor:
         r"""
         Exact Jacobian-vector product along one random probe.
@@ -102,10 +108,10 @@ class LearnableDelta(nn.Module):
         ----------
         model: Callable
             Model to differentiate, compatible with :mod:`torch.func`.
-        x: Tensor
+        input_: Tensor
             Point at which the Jacobian is evaluated.
-        x_std: Tensor
-            Input standard deviation, same shape as `x`.
+        input_std: Tensor
+            Input standard deviation, same shape as `input_`.
 
         Returns
         -------
@@ -115,19 +121,22 @@ class LearnableDelta(nn.Module):
 
         """
         rademacher_tensor = (
-            torch.randint(0, 2, x_std.shape, device=x_std.device).to(x_std.dtype) * 2
+            torch.randint(0, 2, input_std.shape, device=input_std.device).to(
+                input_std.dtype
+            )
+            * 2
             - 1
         )
-        d = x_std * rademacher_tensor
-        _, diff = torch.func.jvp(model, (x,), (d,))
+        d = input_std * rademacher_tensor
+        _, diff = torch.func.jvp(model, (input_,), (d,))
 
         return diff
 
     def zeroth_order(
         self,
         model: Callable[[torch.Tensor], torch.Tensor],
-        x: torch.Tensor,
-        x_std: torch.Tensor,
+        input_: torch.Tensor,
+        input_std: torch.Tensor,
     ) -> torch.Tensor:
         r"""
         Central finite-difference Jacobian-vector product along one random probe.
@@ -136,10 +145,10 @@ class LearnableDelta(nn.Module):
         ----------
         model: Callable
             Model to evaluate.
-        x: Tensor
+        input_: Tensor
             Point at which the Jacobian is approximated.
-        x_std: Tensor
-            Input standard deviation, same shape as `x`.
+        input_std: Tensor
+            Input standard deviation, same shape as `input_`.
 
         Returns
         -------
@@ -149,12 +158,15 @@ class LearnableDelta(nn.Module):
 
         """
         rademacher_tensor = (
-            torch.randint(0, 2, x_std.shape, device=x_std.device).to(x_std.dtype) * 2
+            torch.randint(0, 2, input_std.shape, device=input_std.device).to(
+                input_std.dtype
+            )
+            * 2
             - 1
         )
-        d = x_std * rademacher_tensor
-        diff = (model(x + self.increment * d) - model(x - self.increment * d)) / (
-            2 * self.increment
-        )
+        d = input_std * rademacher_tensor
+        diff = (
+            model(input_ + self.increment * d) - model(input_ - self.increment * d)
+        ) / (2 * self.increment)
 
         return diff
